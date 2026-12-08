@@ -15,7 +15,7 @@ export default {
 
     // 청소 전용 링크 (cleaner-link) — 비밀번호·원주소가 나가는 길만 누구인지 본다
     let who = null, mode = 'full';
-    if (['/rooms', '/extra', '/bookings', '/feed', '/hold/release'].includes(path) || path.startsWith('/access/')) {
+    if (['/rooms', '/extra', '/bookings', '/feed', '/hold/release', '/hold/restore'].includes(path) || path.startsWith('/access/')) {
       who = await whoIs(env, request);
       if (path.startsWith('/access/')) return await handleAccess(env, request, url, path, who);
       mode = await accessMode(env, who);
@@ -89,6 +89,38 @@ export default {
       await syncAllRooms(env);   // 바로 반영
       const after = JSON.parse(await env.HANA_KV.get('feed_hold') || '{}');
       return json({ ok: true, released: !after[b.key] || !(after[b.key].q || []).length }, request);
+    }
+    if (path === '/hold/restore' && request.method === 'POST') {
+      // 잘못 누른 '풀기' 되돌리기 (2026-12-08 402 부킹: 진짜 예약인데 부킹이 iCal 에서 뺐고, 풀기로 화면·내보내기에서 사라졌다)
+      // 그 예약 한 덩어리를 synced_bookings 에 되넣고, 버팀 상태를 '이미 물어본 밤'으로 되살린다 → 다시 푸시 안 함, 🔒 카드로 계속 막음.
+      // 다음 동기화부터는 holdFeed 가 평소처럼 붙잡는다 (피드에 돌아오면 저절로 풀림)
+      if (mode !== 'full') return json({ error: '사장님만' }, request, 403);
+      const b = await request.json().catch(() => ({}));
+      const ch = b.ch, room = b.room, d8 = s => /^\d{8}$/.test(s || '');
+      if (!HOLD_PLATFORMS.includes(ch) || !room || !d8(b.cin) || !d8(b.cout) || b.cin >= b.cout) return json({ error: '잘못된 요청' }, request, 400);
+      const pd = s => ({ y: +s.slice(0, 4), m: +s.slice(4, 6) - 1, d: +s.slice(6, 8) });
+      const ci = pd(b.cin), co = pd(b.cout);
+      const SUM = { bk: 'CLOSED - Not available', tr: 'RoomStatus Fully booked', lv: 'Not available' };
+      const PLAT = { bk: 'booking', tr: 'trip', lv: 'lv' };
+      const bk = { cinY: ci.y, cinM: ci.m, cinD: ci.d, coutY: co.y, coutM: co.m, coutD: co.d, platform: PLAT[ch], summary: b.summary || SUM[ch] };
+      const synced = JSON.parse(await env.HANA_KV.get('synced_bookings') || '{}');
+      if (!synced[room]) return json({ error: '모르는 방' }, request, 404);
+      const list = synced[room][ch] = synced[room][ch] || [];
+      const same = x => x.cinY === bk.cinY && x.cinM === bk.cinM && x.cinD === bk.cinD && x.coutY === bk.coutY && x.coutM === bk.coutM && x.coutD === bk.coutD;
+      if (!list.some(same)) list.push(bk);
+      const dn = (y, m, d) => Math.round(Date.UTC(y, m, d) / 86400000);
+      const nights = []; for (let n = dn(ci.y, ci.m, ci.d); n < dn(co.y, co.m, co.d) && nights.length < 400; n++) nights.push(n);
+      const hk = `${room}|${ch}`, now = Date.now();
+      const hold = JSON.parse(await env.HANA_KV.get('feed_hold') || '{}');
+      const st = hold[hk] = hold[hk] || { m: {}, q: [] };
+      st.m = st.m || {}; st.q = st.q || [];
+      for (const n of nights) { st.m[n] = st.m[n] ?? (now - HOLD_MS); if (!st.q.includes(n)) st.q.push(n); }
+      st.q.sort((a, b2) => a - b2);
+      const ok = JSON.parse(await env.HANA_KV.get('hold_ok') || '{}');
+      if (ok[hk]) { delete ok[hk]; await env.HANA_KV.put('hold_ok', JSON.stringify(ok)); }
+      await env.HANA_KV.put('synced_bookings', JSON.stringify(synced));
+      await env.HANA_KV.put('feed_hold', JSON.stringify(hold));
+      return json({ ok: true, room, ch, nights }, request);
     }
     if (path === '/hold' && request.method === 'GET') {
       // 피드 끊김 버팀 상태 (진단용) — 호실|채널: 처음 풀린 시각. 비어 있으면 버티는 중인 곳 없음
