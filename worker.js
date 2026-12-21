@@ -1122,7 +1122,8 @@ async function readDaylock(env) {
 //   - 조기 퇴실·연장은 cout 이 바뀌므로 짝이 안 맞는다 → 안 건드린다
 //   - 시작일이 오늘·어제일 때만 본다 → 판매 오픈 기간 '꼬리'(402호 12/1→1/1 롤오버)는 자동 제외
 // 상세: docs/features/untrim.md
-const UNTRIM_PLATFORMS = ['bk', 'tr'];   // 앞잘림이 실측된 채널만. ab 는 안 자른다
+const UNTRIM_PLATFORMS = ['bk', 'tr', 'lv'];   // 앞잘림이 실측된 채널만. ab 는 안 자른다
+// lv: 2026-12-21 실측 — 401호 12/20~1/10 이 자정에 12/21~1/10 으로 잘려 '오늘 체크인'·비밀번호 서랍 어긋남
 
 // ── 입실일 되살리기 재료: 어제 원장 (2026-09-23) ──────────────────────────
 // 왜 수첩이 아니라 원장인가 — 실측:
@@ -1611,7 +1612,7 @@ async function fixIcalText(env, text, roomName, key) {
     .concat(seenSegs);                                // 이 피드가 실제로 내보내는 조각도 함께 본다
   let checkoutShown = roomSegs.some(([, z]) => z === todayMs);
 
-  const summary = { bk: 'CLOSED - Not available', tr: 'RoomStatus Fully booked' }[key];
+  const summary = { bk: 'CLOSED - Not available', tr: 'RoomStatus Fully booked', lv: 'Reserved' }[key];
   let extra = '', n = 0;
   for (const a of arch) {
     const az = dayMs(a.coutY, a.coutM, a.coutD), as = dayMs(a.cinY, a.cinM, a.cinD);
@@ -2153,7 +2154,7 @@ async function feedFor(env, room, ch) {
   const resp = await fetch(r[f].replace(/^webcal:\/\//i, 'https://'));
   if (!resp.ok) return null;
   let text = await resp.text();
-  if (ch === 'bk' || ch === 'tr') { try { text = await fixIcalText(env, text, room, ch); } catch (e) {} }
+  if (UNTRIM_PLATFORMS.includes(ch)) { try { text = await fixIcalText(env, text, room, ch); } catch (e) {} }
   if (ch === 'ab') text = text.replace(/\r?\n[ \t]/g, '').replace(/^DESCRIPTION[;:][^\r\n]*\r?\n/gm, '');
   return text;
 }
